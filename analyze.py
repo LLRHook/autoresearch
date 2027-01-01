@@ -1,4 +1,4 @@
-"""Summarize one autoresearch results.tsv in a single, bounded pass."""
+"""Summarize or compare results.tsv logs in one bounded pass per file."""
 
 import argparse
 import heapq
@@ -87,11 +87,13 @@ def decode_line(raw: bytes | None) -> str:
         raise ValueError("invalid_utf8") from None
 
 
-def summarize(lines, top: int = 5) -> dict:
+def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
     """Compute notebook metrics in log order, retaining only the top K deltas."""
     if not 0 <= top <= MAX_TOP:
         raise ValueError(f"top must be between 0 and {MAX_TOP}")
-    counts = dict(keep=0, discard=0, crash=0)
+    if attempts is not None and attempts <= 0:
+        raise ValueError("attempts must be positive")
+    counts = {"keep": 0, "discard": 0, "crash": 0}
     errors = Counter()
     examples = []
     headers = 0
@@ -119,24 +121,25 @@ def summarize(lines, top: int = 5) -> dict:
             continue
 
         counts[row.status] += 1
-        if row.status == "crash":
-            continue
-        if baseline is None:
-            baseline = row
-        if peak is None or row.memory_gb > peak.memory_gb:
-            peak = row
-        if row.status != "keep":
-            continue
-        if best is None or row.score < best.score:
-            best = row
-        if latest is not None and top:
-            # At equal delta the later line is evicted first.
-            hit = (latest.score - row.score, -number, row, latest.line)
-            if len(hits) < top:
-                heapq.heappush(hits, hit)
-            else:
-                heapq.heappushpop(hits, hit)
-        latest = row
+        if row.status != "crash":
+            if baseline is None:
+                baseline = row
+            if peak is None or row.memory_gb > peak.memory_gb:
+                peak = row
+        if row.status == "keep":
+            if best is None or row.score < best.score:
+                best = row
+            if latest is not None and top:
+                # At equal delta the later line is evicted first.
+                hit = (latest.score - row.score, -number, row, latest.line)
+                if len(hits) < top:
+                    heapq.heappush(hits, hit)
+                else:
+                    heapq.heappushpop(hits, hit)
+            latest = row
+        # Crashes cost an attempt. Blank, malformed and repeated header lines do not.
+        if attempts is not None and sum(counts.values()) == attempts:
+            break
 
     if not headers:
         raise ValueError("missing results.tsv header")
@@ -167,8 +170,10 @@ def summarize(lines, top: int = 5) -> dict:
 def render(report: dict) -> str:
     counts = report["counts"]
     lines = [
-        f"{report['experiments']} experiments | {counts['keep']} kept | "
-        f"{counts['discard']} discarded | {counts['crash']} crashed",
+        (
+            f"{report['experiments']} experiments | {counts['keep']} kept | "
+            f"{counts['discard']} discarded | {counts['crash']} crashed"
+        ),
         f"Keep rate: {counts['keep']}/{report['decided']} ({report['keep_rate']:.1%})"
         if report["decided"]
         else "Keep rate: n/a",
@@ -207,29 +212,108 @@ def render(report: dict) -> str:
     return "\n".join(lines)
 
 
+def compare(reference: dict, current: dict) -> dict:
+    """Report measured differences without assuming equal hardware or training time."""
+    warnings = []
+    if reference["experiments"] != current["experiments"]:
+        warnings.append("different_attempt_counts")
+    before, after = reference["baseline"], current["baseline"]
+    if not before or not after:
+        warnings.append("missing_baseline")
+    elif (before["commit"], before["val_bpb"]) != (after["commit"], after["val_bpb"]):
+        warnings.append("different_baselines")
+    if reference["skipped"] or current["skipped"]:
+        warnings.append("skipped_rows")
+
+    def change(key, field, sign=1):
+        old, new = reference[key], current[key]
+        if old is None or new is None:
+            return None
+        # Both inputs are limited to six decimals. Avoid float noise on close runs.
+        return sign * (round(new[field] * MICRO) - round(old[field] * MICRO)) / MICRO
+
+    return {
+        "bpb_saved": change("best_kept", "val_bpb", -1),
+        "extra_peak_gb": change("peak_memory", "memory_gb"),
+        "extra_crashes": current["counts"]["crash"] - reference["counts"]["crash"],
+        "warnings": warnings,
+    }
+
+
+def render_comparison(report: dict) -> str:
+    diff = report["comparison"]
+
+    def signed(value, unit=""):
+        return "n/a" if value is None else f"{value:+.6f}{unit}"
+
+    lines = [
+        "Current compared with reference",
+        f"BPB saved: {signed(diff['bpb_saved'])} (lower best kept score saves bits)",
+        f"Extra peak memory: {signed(diff['extra_peak_gb'], ' GB')}",
+        f"Extra crashes: {diff['extra_crashes']:+d}",
+    ]
+    for warning in diff["warnings"]:
+        lines.append(f"Warning: {warning.replace('_', ' ')}")
+    lines.extend(
+        [
+            "Check that hardware, data and time budgets match before drawing conclusions.",
+            "",
+            "Reference",
+            render(report["reference"]),
+            "",
+            "Current",
+            render(report["current"]),
+        ]
+    )
+    return "\n".join(lines)
+
+
+def read_run(path: str, top: int, attempts: int | None) -> dict:
+    if path == "-":
+        return summarize(records(sys.stdin.buffer), top, attempts)
+    with open(path, "rb") as stream:
+        return summarize(records(stream), top, attempts)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("path", nargs="?", default="results.tsv", help="results.tsv or - for stdin")
     parser.add_argument(
         "--top", type=int, default=5, help=f"number of changes to show (0-{MAX_TOP})"
     )
+    parser.add_argument("--compare-to", metavar="REFERENCE", help="independent reference TSV or -")
+    parser.add_argument(
+        "--attempts",
+        type=int,
+        help="stop each log after this many valid attempts, including crashes",
+    )
     parser.add_argument("--json", action="store_true", help="write a deterministic JSON report")
     parser.add_argument("--strict", action="store_true", help="exit 1 after reporting skipped rows")
     args = parser.parse_args()
+    if args.compare_to == args.path == "-":
+        parser.error("stdin can be used for only one log")
     try:
-        if args.path == "-":
-            report = summarize(records(sys.stdin.buffer), args.top)
-        else:
-            with open(args.path, "rb") as stream:
-                report = summarize(records(stream), args.top)
+        current = read_run(args.path, args.top, args.attempts)
+        skipped = current["skipped"]
+        report = current
+        if args.compare_to is not None:
+            reference = read_run(args.compare_to, args.top, args.attempts)
+            skipped += reference["skipped"]
+            report = {
+                "reference": reference,
+                "current": current,
+                "comparison": compare(reference, current),
+            }
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
     if args.json:
         print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
+    elif args.compare_to is not None:
+        print(render_comparison(report))
     else:
         print(render(report))
-    return int(args.strict and report["skipped"] > 0)
+    return int(args.strict and skipped > 0)
 
 
 if __name__ == "__main__":

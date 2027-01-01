@@ -18,7 +18,7 @@ By design, training runs for a **fixed 5-minute time budget** (wall clock, exclu
 
 ## Quick start
 
-**Requirements:** A single NVIDIA GPU (tested on H100), Python 3.10+, [uv](https://docs.astral.sh/uv/).
+**Requirements:** A single NVIDIA GPU (tested on H100), Python 3.12 (the project default), [uv](https://docs.astral.sh/uv/).
 
 ```bash
 
@@ -51,13 +51,14 @@ The `program.md` file is essentially a super lightweight "skill".
 
 ## Review an experiment history offline
 
-Use Python 3.10+ to inspect one run's `results.tsv` without installing the training
+Use Python 3.12 to inspect one run's `results.tsv` without installing the training
 dependencies. The analyzer reads the log once and writes the report to stdout.
 
 ```bash
 python analyze.py                       # reads results.tsv in the current directory
 python analyze.py results.tsv --top 10  # rank changes against the previous keep
 python analyze.py results.tsv --json --strict > report.json
+python analyze.py today.tsv --compare-to yesterday.tsv --attempts 50
 python -m unittest -v test_analyze
 ```
 
@@ -82,6 +83,23 @@ bits per byte from the baseline.
   shows the first five affected line numbers. It retains at most 50 ranked
   changes (`--top 0` hides them). `--strict` exits 1 after reporting skipped
   rows. An unreadable file, wrong initial header or invalid option exits 2.
+
+### Compare two experiments
+
+Use `--compare-to` for two independent histories. The command above takes the first
+50 valid attempts in each file. A crash consumes a slot. Repeated headers and
+invalid records do not. Reading stops at the requested count, so errors beyond
+that point are outside the report. Omit `--attempts` to process each complete log.
+
+Positive BPB saved means today’s best kept score was lower. Positive extra peak
+GB or extra crashes means today’s run used more memory or crashed more often.
+Missing measurements stay unavailable. The comparison flags unequal attempt
+counts, missing or different baselines, and skipped rows. Check hardware,
+data and training time separately. The five columns cannot establish those.
+
+With `--json` the result contains `reference` and `current` summaries plus a
+`comparison` object. The original single-log JSON format stays unchanged.
+Use `-` for either input. Strict mode checks both logs before returning status 1.
 
 ## Project structure
 

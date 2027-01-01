@@ -5,7 +5,9 @@ import json
 import random
 import subprocess
 import sys
+import tempfile
 import unittest
+from itertools import pairwise
 from pathlib import Path
 
 import analyze
@@ -97,7 +99,7 @@ class MetricsTests(unittest.TestCase):
                 kept.append((line, score))
             rows.append(f"x\t{score / 1e6:.6f}\t{44 if score else 0}\t{status}\ttest\n".encode())
         data = HEADER + b"".join(rows)
-        deltas = [(prev - curr, line) for (_, prev), (line, curr) in zip(kept, kept[1:])]
+        deltas = [(prev - curr, line) for (_, prev), (line, curr) in pairwise(kept)]
         expected = sorted(deltas, key=lambda pair: -pair[0])
         for k in (1, 5, analyze.MAX_TOP):
             result = report(data, k)
@@ -166,11 +168,46 @@ class ReaderTests(unittest.TestCase):
         self.assertEqual([e["line"] for e in result["skip_examples"]], [3, 4, 6])
 
 
+class CompareTests(unittest.TestCase):
+    def test_attempt_limit_does_not_read_the_next_line(self):
+        def rows():
+            yield from analyze.records(io.BytesIO(HEADER + BASE + HEADER + b"broken\n" + CRASH))
+            self.fail("read beyond the two requested attempts")
+
+        run = analyze.summarize(rows(), attempts=2)
+        self.assertEqual(run["experiments"], 2)
+        self.assertEqual(run["counts"]["crash"], 1)
+        self.assertEqual(run["skipped"], 1)
+        self.assertEqual(run["repeated_headers"], 1)
+
+    def test_measurements_keep_their_direction_and_precision(self):
+        earlier = report(HEADER + BASE + DISCARD)
+        now = report(HEADER + BASE + b"x\t0.997899\t44.1\tkeep\ttune\n")
+        result = analyze.compare(earlier, now)
+        self.assertEqual(result["bpb_saved"], 0.000001)
+        self.assertEqual(result["extra_peak_gb"], -5.9)
+        self.assertEqual(result["extra_crashes"], 0)
+        self.assertEqual(result["warnings"], [])
+        self.assertEqual(analyze.compare(now, earlier)["bpb_saved"], -0.000001)
+
+    def test_no_kept_run_and_different_histories(self):
+        earlier = report(HEADER + DISCARD)
+        now = report(HEADER + BASE + CRASH)
+        result = analyze.compare(earlier, now)
+        self.assertIsNone(result["bpb_saved"])
+        self.assertEqual(result["extra_crashes"], 1)
+        self.assertEqual(result["warnings"], ["different_attempt_counts", "different_baselines"])
+        crashed = analyze.compare(report(HEADER + CRASH), earlier)
+        self.assertIsNone(crashed["extra_peak_gb"])
+        self.assertIn("missing_baseline", crashed["warnings"])
+
+
 class CommandTests(unittest.TestCase):
     def run_cli(self, data, *args):
         return subprocess.run(
             [sys.executable, "-B", analyze.__file__, *args, "-"],
             input=data,
+            check=False,
             capture_output=True,
             timeout=10,
         )
@@ -184,6 +221,50 @@ class CommandTests(unittest.TestCase):
         self.assertEqual(normal.stdout, strict.stdout)
         self.assertEqual(json.loads(normal.stdout), report(data))
         self.assertNotIn(str(Path.cwd()), normal.stdout.decode())
+
+    def test_compare_caps_each_input_and_keeps_strict_status(self):
+        with tempfile.TemporaryDirectory() as folder:
+            prior = Path(folder, "prior run.tsv")
+            prior.write_bytes(HEADER + b"incomplete\n" + BASE + CRASH + BASE)
+            args = ("--compare-to", str(prior), "--attempts", "2", "--strict", "--top", "0")
+            data = HEADER + BASE + DISCARD + b"ignored\n"
+            result = self.run_cli(data, *args, "--json")
+            self.assertEqual(result.returncode, 1)
+            combined = json.loads(result.stdout)
+            self.assertEqual(combined["reference"]["experiments"], 2)
+            self.assertEqual(combined["current"]["experiments"], 2)
+            self.assertEqual(combined["current"]["skipped"], 0)
+            self.assertEqual(combined["comparison"]["warnings"], ["skipped_rows"])
+            self.assertEqual(combined["comparison"]["extra_crashes"], -1)
+            self.assertNotIn(folder, result.stdout.decode())
+            text = self.run_cli(data, *args)
+            self.assertIn(b"BPB saved: +0.000000", text.stdout)
+            self.assertIn(b"Extra peak memory: +6.000000 GB", text.stdout)
+            self.assertIn(b"skipped rows", text.stdout)
+            partial = self.run_cli(HEADER + CRASH, *args)
+            self.assertIn(b"BPB saved: n/a", partial.stdout)
+            self.assertIn(b"Extra peak memory: n/a", partial.stdout)
+
+    def test_reference_can_arrive_from_stdin(self):
+        with tempfile.TemporaryDirectory() as folder:
+            current = Path(folder, "today.tsv")
+            current.write_bytes(HEADER + BASE + DISCARD)
+            result = self.run_cli(HEADER + BASE + CRASH, str(current), "--json", "--compare-to")
+            self.assertEqual(result.returncode, 0)
+            parsed = json.loads(result.stdout)
+            self.assertEqual(parsed["current"], report(HEADER + BASE + DISCARD))
+            self.assertEqual(parsed["reference"], report(HEADER + BASE + CRASH))
+            self.assertEqual(parsed["comparison"]["extra_crashes"], -1)
+            invalid = self.run_cli(b"wrong header\n", str(current), "--compare-to")
+            self.assertEqual(invalid.returncode, 2)
+            self.assertFalse(invalid.stdout)
+
+    def test_invalid_comparisons_have_no_partial_output(self):
+        for args in [("--compare-to", "-"), ("--attempts", "0"), ("--attempts", "-5")]:
+            result = self.run_cli(HEADER + BASE, *args)
+            self.assertEqual(result.returncode, 2)
+            self.assertFalse(result.stdout)
+            self.assertNotIn(b"Traceback", result.stderr)
 
     def test_text_and_invalid_input(self):
         result = self.run_cli(HEADER + BASE + CRASH, "--strict")
