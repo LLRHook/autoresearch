@@ -49,12 +49,47 @@ Hi have a look at program.md and let's kick off a new experiment! let's do the s
 
 The `program.md` file is essentially a super lightweight "skill".
 
+## Review an experiment history offline
+
+Use Python 3.10+ to inspect one run's `results.tsv` without installing the training
+dependencies. The analyzer reads the log once and writes the report to stdout.
+
+```bash
+python analyze.py                       # reads results.tsv in the current directory
+python analyze.py results.tsv --top 10  # rank changes against the previous keep
+python analyze.py results.tsv --json --strict > report.json
+python -m unittest -v test_analyze
+```
+
+The [example log](program.md#logging-results) has two keeps, one discard and one
+crash. Its keep rate is 2/3. The best kept commit is `b2c3d4e`, down 0.004700
+bits per byte from the baseline.
+
+- The first valid keep or discard sets the baseline. Crashes count toward total
+  attempts only. Peak memory includes discards. Best kept means lowest kept
+  `val_bpb`, which can differ from the latest keep.
+- Each change is the previous kept score minus the new kept score. A simpler
+  model may be kept even with a zero or negative change. Ties favor earlier
+  lines. JSON uses a fraction for `keep_rate` and `null` for unavailable metrics.
+- Use `-` for stdin. A repeated header resumes the same history. Every valid
+  row counts, including retries of the same commit. Remove overlapping copies
+  before concatenating logs and analyze independent runs separately.
+- Use the five tab-separated fields in `program.md`, one UTF-8 line per attempt.
+  Blank lines, a UTF-8 BOM and CRLF are accepted. Scores and GB use positive
+  decimals with up to eight integer and six fractional digits, or two zeros for a crash.
+  A complete last row needs no final newline.
+- The reader skips malformed rows and lines over 16 KiB, reports counts and
+  shows the first five affected line numbers. It retains at most 50 ranked
+  changes (`--top 0` hides them). `--strict` exits 1 after reporting skipped
+  rows. An unreadable file, wrong initial header or invalid option exits 2.
+
 ## Project structure
 
 ```
 prepare.py      — constants, data prep + runtime utilities (do not modify)
 train.py        — model, optimizer, training loop (agent modifies this)
 program.md      — agent instructions
+analyze.py      — offline results.tsv summary (standard library only)
 pyproject.toml  — dependencies
 ```
 
