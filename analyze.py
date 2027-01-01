@@ -13,7 +13,10 @@ HEADER = "commit\tval_bpb\tmemory_gb\tstatus\tdescription"
 MAX_LINE = 16 * 1024  # bytes including the line ending
 MAX_EXAMPLES = 5
 MAX_TOP = 50
+MAX_CHECKPOINTS = 32
 MICRO = 1_000_000
+CONTROL = re.compile(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]")
+SPACE = re.compile(r"\s")
 DECIMAL = re.compile(r"[0-9]{1,8}(?:\.[0-9]{1,6})?")
 
 
@@ -51,13 +54,13 @@ class Experiment:
 
 
 def parse_row(number: int, text: str) -> Experiment:
-    if re.search(r"[\x00-\x08\x0a-\x1f\x7f-\x9f]", text):
+    if CONTROL.search(text):
         raise ValueError("control_character")
     fields = text.split("\t")
     if len(fields) != 5:
         raise ValueError("column_count")
     commit, bpb, memory, status, description = (field.strip() for field in fields)
-    if not commit or not description or any(c.isspace() for c in commit):
+    if not commit or not description or SPACE.search(commit):
         raise ValueError("invalid_label")
     status = status.lower()
     if status not in ("keep", "discard", "crash"):
@@ -82,12 +85,70 @@ def decode_line(raw: bytes | None) -> str:
     if raw is None:
         raise ValueError("oversized")
     try:
-        return raw.decode("utf-8-sig").removesuffix("\n").removesuffix("\r")
+        return raw.decode("utf-8").removeprefix("\ufeff").removesuffix("\n").removesuffix("\r")
     except UnicodeDecodeError:
         raise ValueError("invalid_utf8") from None
 
 
-def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
+def numeric_checkpoints(raw: str) -> tuple[int, ...]:
+    fields = raw.split(",")
+    if len(fields) > MAX_CHECKPOINTS or any(not re.fullmatch(r"[0-9]{1,12}", v) for v in fields):
+        raise argparse.ArgumentTypeError("use up to 32 comma-separated attempt counts")
+    points = tuple(sorted(set(map(int, fields))))
+    if points[0] < 1:
+        raise argparse.ArgumentTypeError("checkpoints start at one attempt")
+    return points
+
+
+def memory_limit(raw: str) -> float:
+    if not DECIMAL.fullmatch(raw) or float(raw) == 0:
+        raise argparse.ArgumentTypeError("memory limit must be positive with at most six decimal places")
+    return float(raw)
+
+
+class Trajectory:
+    """Small numeric snapshots. Keep one additional row, regardless of log length."""
+
+    def __init__(self, limit_gb=None, checkpoints=None):
+        self.limit_gb = limit_gb
+        self.checkpoints = set(checkpoints or (1 << i for i in range(MAX_CHECKPOINTS)))
+        self.custom = checkpoints or ()
+        self.points = []
+        self.eligible = 0
+        self.best = None
+        self.attempt = None
+
+    def record(self, row, count, crashes, peak):
+        if row.status == "keep" and (self.limit_gb is None or row.memory_gb <= self.limit_gb):
+            self.eligible += 1
+            if self.best is None or row.score < self.best.score:
+                self.best, self.attempt = row, count
+        if count in self.checkpoints:
+            self.snapshot(count, crashes, peak)
+
+    def snapshot(self, count, crashes, peak):
+        self.points.append({
+            "attempts": count,
+            "best_bpb": self.best.score / MICRO if self.best else None,
+            "best_line": self.best.line if self.best else None,
+            "crashes": crashes,
+            "peak_gb": peak.memory_gb if peak else None,
+        })
+
+    def finish(self, count, crashes, peak):
+        if count and count not in self.checkpoints:
+            self.snapshot(count, crashes, peak)
+        return {
+            "memory_limit_gb": self.limit_gb,
+            "eligible_keeps": self.eligible,
+            "best": self.best.report() if self.best else None,
+            "first_reached": self.attempt,
+            "checkpoints": self.points,
+            "unreached": [n for n in self.custom if n > count],
+        }
+
+
+def summarize(lines, top: int = 5, attempts: int | None = None, *, trajectory=None) -> dict:
     """Compute notebook metrics in log order, retaining only the top K deltas."""
     if not 0 <= top <= MAX_TOP:
         raise ValueError(f"top must be between 0 and {MAX_TOP}")
@@ -96,7 +157,7 @@ def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
     counts = {"keep": 0, "discard": 0, "crash": 0}
     errors = Counter()
     examples = []
-    headers = 0
+    count = headers = 0
     baseline = best = latest = peak = None
     hits = []
 
@@ -120,6 +181,7 @@ def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
                 examples.append({"line": number, "reason": reason})
             continue
 
+        count += 1
         counts[row.status] += 1
         if row.status != "crash":
             if baseline is None:
@@ -137,16 +199,18 @@ def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
                 else:
                     heapq.heappushpop(hits, hit)
             latest = row
+        if trajectory is not None:
+            trajectory.record(row, count, counts["crash"], peak)
         # Crashes cost an attempt. Blank, malformed and repeated header lines do not.
-        if attempts is not None and sum(counts.values()) == attempts:
+        if attempts is not None and count == attempts:
             break
 
     if not headers:
         raise ValueError("missing results.tsv header")
     decided = counts["keep"] + counts["discard"]
     gain = baseline.score - best.score if best else None
-    return {
-        "experiments": sum(counts.values()),
+    report = {
+        "experiments": count,
         "counts": counts,
         "decided": decided,
         "keep_rate": counts["keep"] / decided if decided else None,
@@ -165,6 +229,9 @@ def summarize(lines, top: int = 5, attempts: int | None = None) -> dict:
         "skip_reasons": dict(errors),
         "skip_examples": examples,
     }
+    if trajectory is not None:
+        report["trajectory"] = trajectory.finish(count, counts["crash"], peak)
+    return report
 
 
 def render(report: dict) -> str:
@@ -198,6 +265,18 @@ def render(report: dict) -> str:
             f"Baseline to best: {report['improvement_bpb']:+.6f} BPB "
             f"({report['improvement_percent']:+.2f}%)"
         )
+    if "trajectory" in report:
+        review = report["trajectory"]
+        limit = review["memory_limit_gb"]
+        scope = f"at or below {limit} GB" if limit is not None else "without a memory limit"
+        row = review["best"]
+        lines.append(f"Best kept {scope} | " + (describe(row) if row else "n/a"))
+        for point in review["checkpoints"]:
+            score = point["best_bpb"]
+            label = "n/a" if score is None else f"{score:.6f} BPB"
+            lines.append(f"Attempt {point['attempts']} | {label} | {point['crashes']} crashed")
+        if review["unreached"]:
+            lines.append("Unreached attempts | " + ", ".join(map(str, review["unreached"])))
     if report["top_hits"]:
         lines.append("Top changes vs previous keep (positive is better):")
         for hit in report["top_hits"]:
@@ -232,12 +311,23 @@ def compare(reference: dict, current: dict) -> dict:
         # Both inputs are limited to six decimals. Avoid float noise on close runs.
         return sign * (round(new[field] * MICRO) - round(old[field] * MICRO)) / MICRO
 
-    return {
+    result = {
         "bpb_saved": change("best_kept", "val_bpb", -1),
         "extra_peak_gb": change("peak_memory", "memory_gb"),
         "extra_crashes": current["counts"]["crash"] - reference["counts"]["crash"],
         "warnings": warnings,
     }
+    if "trajectory" in reference and "trajectory" in current:
+        ref, run = reference["trajectory"], current["trajectory"]
+        if ref["memory_limit_gb"] != run["memory_limit_gb"]:
+            raise ValueError("memory limits differ")
+        if ref["best"] is not None and run["best"] is not None:
+            result["eligible_bpb_saved"] = (
+                round(ref["best"]["val_bpb"] * MICRO) - round(run["best"]["val_bpb"] * MICRO)
+            ) / MICRO
+        else:
+            result["eligible_bpb_saved"] = None
+    return result
 
 
 def render_comparison(report: dict) -> str:
@@ -252,6 +342,8 @@ def render_comparison(report: dict) -> str:
         f"Extra peak memory: {signed(diff['extra_peak_gb'], ' GB')}",
         f"Extra crashes: {diff['extra_crashes']:+d}",
     ]
+    if "eligible_bpb_saved" in diff:
+        lines.append(f"BPB saved among eligible keeps | {signed(diff['eligible_bpb_saved'])}")
     for warning in diff["warnings"]:
         lines.append(f"Warning: {warning.replace('_', ' ')}")
     lines.extend(
@@ -268,11 +360,11 @@ def render_comparison(report: dict) -> str:
     return "\n".join(lines)
 
 
-def read_run(path: str, top: int, attempts: int | None) -> dict:
+def read_run(path: str, top: int, attempts: int | None, trajectory=None) -> dict:
     if path == "-":
-        return summarize(records(sys.stdin.buffer), top, attempts)
+        return summarize(records(sys.stdin.buffer), top, attempts, trajectory=trajectory)
     with open(path, "rb") as stream:
-        return summarize(records(stream), top, attempts)
+        return summarize(records(stream), top, attempts, trajectory=trajectory)
 
 
 def main():
@@ -287,17 +379,28 @@ def main():
         type=int,
         help="stop each log after this many valid attempts, including crashes",
     )
-    parser.add_argument("--json", action="store_true", help="write a deterministic JSON report")
+    parser.add_argument("--at", type=numeric_checkpoints, help="record the best kept score at these attempt counts")
+    parser.add_argument("--memory-gb", type=memory_limit, help="also rank kept runs within this measured GB budget")
+    output = parser.add_mutually_exclusive_group()
+    output.add_argument("--json", action="store_true", help="write a deterministic JSON report")
+    output.add_argument("--html", action="store_true", help="write a self-contained HTML review")
     parser.add_argument("--strict", action="store_true", help="exit 1 after reporting skipped rows")
     args = parser.parse_args()
     if args.compare_to == args.path == "-":
         parser.error("stdin can be used for only one log")
+
+    def load(path):
+        review = None
+        if args.html or args.at is not None or args.memory_gb is not None:
+            review = Trajectory(args.memory_gb, args.at)
+        return read_run(path, args.top, args.attempts, review)
+
     try:
-        current = read_run(args.path, args.top, args.attempts)
+        current = load(args.path)
         skipped = current["skipped"]
         report = current
         if args.compare_to is not None:
-            reference = read_run(args.compare_to, args.top, args.attempts)
+            reference = load(args.compare_to)
             skipped += reference["skipped"]
             report = {
                 "reference": reference,
@@ -307,7 +410,10 @@ def main():
     except (OSError, ValueError) as exc:
         parser.error(str(exc))
     sys.stdout.reconfigure(encoding="utf-8", newline="\n")
-    if args.json:
+    if args.html:
+        from run_review import render_html
+        print(render_html(report, args.attempts))
+    elif args.json:
         print(json.dumps(report, sort_keys=True, indent=2, allow_nan=False))
     elif args.compare_to is not None:
         print(render_comparison(report))

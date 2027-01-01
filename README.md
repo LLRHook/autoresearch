@@ -59,7 +59,7 @@ python analyze.py                       # reads results.tsv in the current direc
 python analyze.py results.tsv --top 10  # rank changes against the previous keep
 python analyze.py results.tsv --json --strict > report.json
 python analyze.py today.tsv --compare-to yesterday.tsv --attempts 50
-python -m unittest -v test_analyze
+python -m unittest -v test_analyze test_run_review
 ```
 
 The [example log](program.md#logging-results) has two keeps, one discard and one
@@ -101,6 +101,39 @@ With `--json` the result contains `reference` and `current` summaries plus a
 `comparison` object. The original single-log JSON format stays unchanged.
 Use `-` for either input. Strict mode checks both logs before returning status 1.
 
+### Pick a run to reproduce
+
+```bash
+python analyze.py today.tsv --compare-to yesterday.tsv --attempts 100 \
+  --memory-gb 24 --at 5,10,25,50,100 --html > review.html
+```
+
+Open the resulting file locally. It includes an accessible chart and the exact
+scores, plus expandable lists of changes. No scripts, training libraries or
+network connection are needed. Commit identifiers and experiment descriptions
+are visible in the file. Review them before sharing it.
+
+- `--memory-gb 24` selects the lowest validation BPB among kept attempts that
+  reported **at most** 24 GB. The first equally good attempt wins. Peak memory,
+  crash counts, raw best and top changes still cover the whole attempt budget.
+  A discarded measurement can set the peak but cannot win. Recorded memory can
+  be rounded, so leave headroom when choosing the next run.
+- `--at` accepts up to 32 comma-separated positive counts. The report records
+  those checkpoints in one pass and includes the last valid attempt reached.
+  It marks requested counts beyond the end. If omitted, the review samples
+  powers of two up through 2³¹ plus the last attempt. Only `--attempts` limits
+  how many valid records are read.
+- Text and JSON also accept either option. The JSON then gains a `trajectory`
+  per run. `comparison.eligible_bpb_saved` uses the memory limit, while
+  `comparison.bpb_saved` retains its original meaning. Missing candidates produce
+  `null`. Without these options the text and JSON formats are unchanged.
+  Use one output mode per command.
+
+A checkpoint describes what had happened by that attempt. If the two runs
+finish at different counts, compare rows present on both sides. A missing
+checkpoint carries no estimate. Check starting conditions, hardware and
+training time before making a decision.
+
 ## Project structure
 
 ```
@@ -108,6 +141,7 @@ prepare.py      — constants, data prep + runtime utilities (do not modify)
 train.py        — model, optimizer, training loop (agent modifies this)
 program.md      — agent instructions
 analyze.py      — offline results.tsv summary (standard library only)
+run_review.py   — static HTML report for one or two logs
 pyproject.toml  — dependencies
 ```
 
